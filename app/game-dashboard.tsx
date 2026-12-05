@@ -109,8 +109,8 @@ import {
 } from "@/lib/game-types";
 import {
   defaultProfileSettings,
-  savePublicProfileToFirestore,
-  type PublicProfileData,
+  loadOrCreatePublicProfileSettings,
+  syncPublicLibraryToFirestore,
   type PublicProfileSettings,
 } from "@/lib/share";
 
@@ -152,9 +152,9 @@ export function GameDashboard() {
   const [communityShareGame, setCommunityShareGame] = useState<Game | null>(null);
   const [profilesDialogOpen, setProfilesDialogOpen] = useState(false);
   const [currentNavTab, setCurrentNavTab] = useState<"library" | "community">("community");
-  const [publicProfileSettings, setPublicProfileSettings] = useState<PublicProfileSettings>(
-    defaultProfileSettings
-  );
+  const [loadedPublicProfile, setLoadedPublicProfile] = useState<{ uid: string; settings: PublicProfileSettings } | null>(null);
+  const profileReady = user !== null && loadedPublicProfile?.uid === user.uid;
+  const publicProfileSettings = profileReady ? loadedPublicProfile.settings : { ...defaultProfileSettings, isPublic: false };
   const [publicViewUid, setPublicViewUid] = useState<string | null>(() => {
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
@@ -188,7 +188,11 @@ export function GameDashboard() {
       setLoading(false);
     }, 4000);
 
+    let currentLoad = 0;
     const unsubscribe = onAuthStateChanged(authClient, async current => {
+      const load = ++currentLoad;
+      setLoadedPublicProfile(null);
+      setShareOpen(false);
       window.clearTimeout(fallback);
       setUser(current);
       setAuthReady(true);
@@ -225,13 +229,14 @@ export function GameDashboard() {
                   : updated?.toDate?.().toISOString() ?? new Date().toISOString(),
             } as Game;
           });
+        if (load !== currentLoad) return;
         setGames(loadedGames);
 
-        const [goalsSnapshot, settingsSnapshot, pubSnap] = await Promise.all([
+        const [goalsSnapshot, settingsSnapshot] = await Promise.all([
           getDoc(doc(store, "users", current.uid, "settings", "goals")).catch(() => null),
           getDoc(doc(store, "users", current.uid, "settings", "preferences")).catch(() => null),
-          getDoc(doc(store, "publicProfiles", current.uid)).catch(() => null),
         ]);
+        if (load !== currentLoad) return;
         if (goalsSnapshot?.exists()) setGoals({ ...defaultGoals, ...goalsSnapshot.data() } as Goals);
         if (settingsSnapshot?.exists()) {
           const preferences = { ...defaultSettings, ...settingsSnapshot.data() } as AppSettings;
@@ -239,41 +244,24 @@ export function GameDashboard() {
           setViewMode(preferences.defaultView);
           setSort(preferences.defaultSort);
         }
-        if (pubSnap?.exists()) {
-          const pubData = pubSnap.data() as PublicProfileData;
-          const shouldMigrateToPublic = pubData.visibilityExplicit !== true;
-          const nextPublicSettings: PublicProfileSettings = {
-            isPublic: shouldMigrateToPublic ? true : (pubData.isPublic ?? true),
-            visibilityExplicit: true,
-            handle: pubData.handle || current.displayName || "Gamer",
-            bio: pubData.bio || defaultProfileSettings.bio,
-            hideNotes: pubData.settings?.hideNotes ?? true,
-            hideSessions: pubData.settings?.hideSessions ?? true,
-            hideHours: pubData.settings?.hideHours ?? false,
-            hideWishlist: pubData.settings?.hideWishlist ?? false,
-          };
-          setPublicProfileSettings(nextPublicSettings);
-          if (shouldMigrateToPublic) {
-            await savePublicProfileToFirestore(store, current.uid, nextPublicSettings, loadedGames);
-          }
-        } else {
-          const newProfileSettings: PublicProfileSettings = {
-            ...defaultProfileSettings,
-            isPublic: true,
-            visibilityExplicit: true,
-            handle: current.displayName || "Gamer",
-          };
-          setPublicProfileSettings(newProfileSettings);
-          await savePublicProfileToFirestore(store, current.uid, newProfileSettings, loadedGames);
+        try {
+          const profile = await loadOrCreatePublicProfileSettings(store, current.uid, current.displayName || "Gamer", loadedGames);
+          if (load === currentLoad) setLoadedPublicProfile({ uid: current.uid, settings: profile });
+        } catch (error) {
+          if (load !== currentLoad) return;
+          console.warn("Error loading profile privacy:", error);
+          toast.error("No pudimos cargar la privacidad del perfil. No se cambió la visibilidad.");
         }
       } catch (error) {
+        if (load !== currentLoad) return;
         console.error("Error loading library:", error);
         toast.error("No pudimos cargar tu biblioteca.");
       } finally {
-        setLoading(false);
+        if (load === currentLoad) setLoading(false);
       }
     });
     return () => {
+      currentLoad++;
       window.clearTimeout(fallback);
       unsubscribe();
     };
@@ -529,10 +517,18 @@ export function GameDashboard() {
     if (auth) await signOut(auth);
   }
 
+  function openShareSettings() {
+    if (!profileReady) {
+      toast.error("La privacidad del perfil no está disponible. Recarga la página para volver a intentarlo.");
+      return;
+    }
+    setShareOpen(true);
+  }
+
   async function syncPublic(nextGames: Game[]) {
-    if (!publicProfileSettings.isPublic || !user || !db) return;
+    if (!profileReady || !publicProfileSettings.isPublic || !user || !db) return;
     try {
-      await savePublicProfileToFirestore(db, user.uid, publicProfileSettings, nextGames);
+      await syncPublicLibraryToFirestore(db, user.uid, nextGames);
     } catch (e) {
       console.warn("Error sync public profile", e);
     }
@@ -904,7 +900,7 @@ export function GameDashboard() {
           userName={user?.displayName || "Gamer"}
           publicSettings={publicProfileSettings}
           onViewMyProfile={() => user && setPublicViewUid(user.uid)}
-          onOpenShareSettings={() => setShareOpen(true)}
+          onOpenShareSettings={openShareSettings}
           onLoadProfile={uid => setPublicViewUid(uid)}
         />
       </>
@@ -1025,7 +1021,7 @@ export function GameDashboard() {
             <Button
               variant="outline"
               className="border-cyan-400/30 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
-              onClick={() => setShareOpen(true)}
+              onClick={openShareSettings}
               title="Compartir colección"
             >
               <Share2 className="mr-1.5 size-4 text-cyan-300" />
@@ -1083,7 +1079,7 @@ export function GameDashboard() {
                   <Globe />
                   Comunidad Gamer
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => setShareOpen(true)}>
+                <DropdownMenuItem onClick={openShareSettings}>
                   <Share2 />
                   Compartir colección
                 </DropdownMenuItem>
@@ -1157,7 +1153,7 @@ export function GameDashboard() {
           gameToShare={communityShareGame}
           onGameShareConsumed={() => setCommunityShareGame(null)}
           publicProfileSettings={publicProfileSettings}
-          onOpenShareSettings={() => setShareOpen(true)}
+          onOpenShareSettings={openShareSettings}
           onViewProfile={targetUid => setPublicViewUid(targetUid)}
           onBackToLibrary={() => setCurrentNavTab("library")}
         />
@@ -1586,7 +1582,7 @@ export function GameDashboard() {
         games={games}
       />
 
-      {user && (
+      {user && profileReady && (
         <ShareDialog
           open={shareOpen}
           setOpen={setShareOpen}
@@ -1595,7 +1591,9 @@ export function GameDashboard() {
           games={games}
           db={db}
           savedSettings={publicProfileSettings}
-          onSettingsUpdated={setPublicProfileSettings}
+          onSettingsUpdated={next => setLoadedPublicProfile(previous =>
+            previous?.uid === user.uid ? { uid: user.uid, settings: next } : previous
+          )}
           onPreviewPublic={() => setPublicViewUid(user.uid)}
         />
       )}
@@ -1607,7 +1605,7 @@ export function GameDashboard() {
         userName={profileName}
         publicSettings={publicProfileSettings}
         onViewMyProfile={() => user && setPublicViewUid(user.uid)}
-        onOpenShareSettings={() => setShareOpen(true)}
+        onOpenShareSettings={openShareSettings}
         onLoadProfile={uid => setPublicViewUid(uid)}
       />
     </div>
