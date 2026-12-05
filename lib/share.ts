@@ -190,12 +190,11 @@ export function sanitizeGamesForPublic(
   };
 }
 
-export async function savePublicProfileToFirestore(
-  db: Firestore,
+function buildPublicProfile(
   userId: string,
   settings: PublicProfileSettings,
   rawGames: Array<PublicGame & { isPrivate?: boolean }>
-): Promise<PublicProfileData> {
+): PublicProfileData {
   const { sanitizedGames, stats } = sanitizeGamesForPublic(rawGames, settings);
 
   let finalGames = sanitizedGames;
@@ -247,6 +246,68 @@ export async function savePublicProfileToFirestore(
     games: finalGames,
   };
 
+  return payload;
+}
+
+type ProfileLibrary = Parameters<typeof buildPublicProfile>[2];
+
+function storedProfileSettings(profile: PublicProfileData, fallbackHandle = "Gamer"): PublicProfileSettings {
+  return {
+    ...defaultProfileSettings,
+    ...profile.settings,
+    // A stored private choice wins, even for older profiles without the explicit marker.
+    isPublic: profile.isPublic === true,
+    visibilityExplicit: profile.visibilityExplicit === true,
+    handle: profile.handle || fallbackHandle,
+    bio: profile.bio || defaultProfileSettings.bio,
+  };
+}
+
+export async function loadOrCreatePublicProfileSettings(
+  db: Firestore,
+  userId: string,
+  handle: string,
+  games: ProfileLibrary
+): Promise<PublicProfileSettings> {
+  const ref = doc(db, "publicProfiles", userId);
+  // The server transaction distinguishes a read error from confirmed absence.
+  return runTransaction(db, async transaction => {
+    const existing = await transaction.get(ref);
+    if (existing.exists()) return storedProfileSettings(existing.data() as PublicProfileData, handle);
+
+    const settings = { ...defaultProfileSettings, visibilityExplicit: true, handle };
+    transaction.set(ref, {
+      ...buildPublicProfile(userId, settings, games),
+      timestamp: serverTimestamp(),
+    });
+    return settings;
+  });
+}
+
+export async function syncPublicLibraryToFirestore(
+  db: Firestore,
+  userId: string,
+  games: ProfileLibrary
+): Promise<void> {
+  const ref = doc(db, "publicProfiles", userId);
+  await runTransaction(db, async transaction => {
+    const existing = await transaction.get(ref);
+    if (!existing.exists()) return;
+    const settings = storedProfileSettings(existing.data() as PublicProfileData);
+    if (!settings.isPublic) return;
+    const { games: publicGames, stats, updatedAt } = buildPublicProfile(userId, settings, games);
+    // Refresh only derived library fields; never overwrite visibility or sharing preferences.
+    transaction.update(ref, { games: publicGames, stats, updatedAt, timestamp: serverTimestamp() });
+  });
+}
+
+export async function savePublicProfileToFirestore(
+  db: Firestore,
+  userId: string,
+  settings: PublicProfileSettings,
+  rawGames: ProfileLibrary
+): Promise<PublicProfileData> {
+  const payload = buildPublicProfile(userId, settings, rawGames);
   const ref = doc(db, "publicProfiles", userId);
   await setDoc(ref, {
     ...payload,
